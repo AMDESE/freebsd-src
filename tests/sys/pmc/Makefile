@@ -1,4 +1,5 @@
 TESTSDIR=	${TESTSBASE}/sys/pmc
+BINDIR=		${TESTSDIR}
 
 ATF_TESTS_C+=	pmc_api_test
 ATF_TESTS_C+=	pmc_busy_target_test
@@ -6,6 +7,7 @@ ATF_TESTS_C+=	pmc_credexec_test
 ATF_TESTS_C+=	pmc_detach_test
 ATF_TESTS_C+=	pmc_exec_test
 ATF_TESTS_C+=	pmc_fork_test
+ATF_TESTS_C+=	pmc_group_exec_test
 ATF_TESTS_C+=	pmc_group_gate_test
 ATF_TESTS_C+=	pmc_group_test
 ATF_TESTS_C+=	pmc_groupread_test
@@ -33,6 +35,7 @@ TESTS_SUBDIRS+=	amd
 .endif
 
 TEST_METADATA.pmc_fork_test+=		is_exclusive="true"
+TEST_METADATA.pmc_group_exec_test+=	is_exclusive="true"
 TEST_METADATA.pmc_group_gate_test+=	is_exclusive="true"
 TEST_METADATA.pmc_group_test+=		is_exclusive="true"
 TEST_METADATA.pmc_groupread_test+=	is_exclusive="true"
@@ -48,6 +51,8 @@ TEST_METADATA.pmc_rdpmc_test+=		is_exclusive="true"
 TEST_METADATA.pmc_ss_test+=		is_exclusive="true"
 TEST_METADATA.pmc_unload_test+=		is_exclusive="true"
 TEST_METADATA.pmcstat_tsc_test+=	required_kmods="hwpmc"
+
+PROGS+=		pmc_exec_credential_helper
 
 LIBADD+=			pmc
 LIBADD.pmc_busy_target_test+=	pthread
