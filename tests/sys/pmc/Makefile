@@ -17,6 +17,7 @@ ATF_TESTS_C+=	pmc_pidtrack_test
 ATF_TESTS_C+=	pmc_residual_test
 ATF_TESTS_C+=	pmc_row_test
 ATF_TESTS_C+=	pmc_ss_test
+ATF_TESTS_C+=	pmc_sys_group_test
 ATF_TESTS_C+=	pmc_unload_test
 ATF_TESTS_C+=	pmc_wrap_test
 
@@ -41,6 +42,7 @@ TEST_METADATA.pmc_group_gate_test+=	is_exclusive="true"
 TEST_METADATA.pmc_group_test+=		is_exclusive="true"
 TEST_METADATA.pmc_groupread_test+=	is_exclusive="true"
 TEST_METADATA.pmc_residual_test+=	is_exclusive="true"
+TEST_METADATA.pmc_sys_group_test+=	is_exclusive="true"
 
 TEST_METADATA.pmc_exterr_test+=		required_user="root"
 TEST_METADATA.pmc_busy_target_test+=	is_exclusive="true"
