@@ -254,6 +254,22 @@ ATF_TC_BODY(group_amd_subclass, tc)
 	require_exterr("subclass does not support groups");
 }
 
+ATF_TC_WITHOUT_HEAD(groupread_nonleader);
+ATF_TC_BODY(groupread_nonleader, tc)
+{
+	pmc_id_t id;
+	uint32_t n;
+
+	ATF_REQUIRE_FEATURE("exterr_strings");
+	require_hwpmc();
+	allocate_soft_pmc(PMC_MODE_TC, PMC_CPU_ANY, &id);
+	n = 0;
+	clear_exterr();
+	ATF_REQUIRE_ERRNO(EINVAL, pmc_group_read(id, &n, NULL, NULL) == -1);
+	require_exterr("is not a committed group leader");
+	ATF_REQUIRE_EQ(0, pmc_release(id));
+}
+
 ATF_TC_WITHOUT_HEAD(group_counting_logfile);
 ATF_TC_BODY(group_counting_logfile, tc)
 {
@@ -537,6 +553,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pmcattach_running_pmc);
 	ATF_TP_ADD_TC(tp, group_unsupported);
 	ATF_TP_ADD_TC(tp, group_amd_subclass);
+	ATF_TP_ADD_TC(tp, groupread_nonleader);
 	ATF_TP_ADD_TC(tp, group_counting_logfile);
 	ATF_TP_ADD_TC(tp, pmcstart_no_logfile);
 	ATF_TP_ADD_TC(tp, pmcrw_no_flags);

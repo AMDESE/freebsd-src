@@ -5,6 +5,9 @@ ATF_TESTS_C+=	pmc_busy_target_test
 ATF_TESTS_C+=	pmc_credexec_test
 ATF_TESTS_C+=	pmc_detach_test
 ATF_TESTS_C+=	pmc_exec_test
+ATF_TESTS_C+=	pmc_group_gate_test
+ATF_TESTS_C+=	pmc_group_test
+ATF_TESTS_C+=	pmc_groupread_test
 ATF_TESTS_C+=	pmc_lifecycle_test
 ATF_TESTS_C+=	pmc_log_test
 ATF_TESTS_C+=	pmc_pidtrack_test
@@ -28,6 +31,10 @@ ATF_TESTS_SH+=	pmcstat_tsc_test
 TESTS_SUBDIRS+=	amd
 .endif
 
+TEST_METADATA.pmc_group_gate_test+=	is_exclusive="true"
+TEST_METADATA.pmc_group_test+=		is_exclusive="true"
+TEST_METADATA.pmc_groupread_test+=	is_exclusive="true"
+
 TEST_METADATA.pmc_exterr_test+=		required_user="root"
 TEST_METADATA.pmc_busy_target_test+=	is_exclusive="true"
 TEST_METADATA.pmc_callchain_ur_test+=	is_exclusive="true"
@@ -41,6 +48,7 @@ TEST_METADATA.pmc_unload_test+=		is_exclusive="true"
 TEST_METADATA.pmcstat_tsc_test+=	required_kmods="hwpmc"
 
 LIBADD+=			pmc
+LIBADD.pmc_busy_target_test+=	pthread
 LIBADD.pmc_detach_test+=	pthread
 LIBADD.pmc_unload_test+=	memstat
 

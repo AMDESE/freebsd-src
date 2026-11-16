@@ -12,10 +12,12 @@
 
 #include <sys/param.h>
 #include <sys/cpuset.h>
+#include <sys/procdesc.h>
 #include <sys/wait.h>
 
 #include <errno.h>
 #include <pmc.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -256,8 +258,75 @@ ATF_TC_BODY(owner_exit_busy_target, tc)
 	stop_target(pid);
 }
 
+static void *
+migrate(void *arg __unused)
+{
+	cpuset_t mask;
+	int cpu;
+
+	cpu = target_cpu;
+	for (;;) {
+		CPU_ZERO(&mask);
+		CPU_SET(cpu, &mask);
+		if (cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1,
+		    sizeof(mask), &mask) != 0)
+			_exit(1);
+		cpu = cpu == target_cpu ? owner_cpu : target_cpu;
+	}
+}
+
+ATF_TC(group_release_stress);
+ATF_TC_HEAD(group_release_stress, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Release groups as target threads migrate");
+	atf_tc_set_md_var(tc, "require.config", "pmc_stress");
+	atf_tc_set_md_var(tc, "timeout", "1800");
+}
+ATF_TC_BODY(group_release_stress, tc)
+{
+	const char *event;
+	pthread_t worker;
+	pmc_id_t id;
+	uint32_t gid;
+	pid_t pid;
+	int fd[2], i, pd, status;
+	char ready;
+
+	pick_cpus();
+	event = counting_event();
+	ATF_REQUIRE(pipe(fd) == 0);
+	pid = pdfork(&pd, 0);
+	ATF_REQUIRE(pid >= 0);
+	if (pid == 0) {
+		close(fd[0]);
+		if (pthread_create(&worker, NULL, migrate, NULL) != 0 ||
+		    write(fd[1], "x", 1) != 1)
+			_exit(1);
+		migrate(NULL);
+	}
+	close(fd[1]);
+	ATF_REQUIRE(read(fd[0], &ready, 1) == 1);
+	close(fd[0]);
+	for (i = 0; i < 10000; i++) {
+		ATF_REQUIRE(pmc_allocate_group(event, PMC_MODE_TC, 0,
+		    PMC_CPU_ANY, &id, 0) == 0);
+		ATF_REQUIRE(pmc_group_create(&gid) == 0);
+		ATF_REQUIRE(pmc_group_add(gid, id, 1) == 0);
+		ATF_REQUIRE(pmc_group_commit(gid) == 0);
+		ATF_REQUIRE(pmc_attach(id, pid) == 0);
+		ATF_REQUIRE(pmc_start(id) == 0);
+		ATF_REQUIRE(pmc_release(id) == 0);
+	}
+	ATF_REQUIRE(pdkill(pd, SIGKILL) == 0);
+	ATF_REQUIRE(waitpid(pid, &status, 0) == pid);
+	ATF_REQUIRE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+	close(pd);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
+	ATF_TP_ADD_TC(tp, group_release_stress);
 	ATF_TP_ADD_TC(tp, release_busy_target);
 	ATF_TP_ADD_TC(tp, detach_busy_target);
 	ATF_TP_ADD_TC(tp, owner_exit_busy_target);
