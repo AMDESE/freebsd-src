@@ -3167,6 +3167,9 @@ pmc_can_allocate_row(int ri, enum pmc_mode mode)
 
 	PMCDBG2(PMC,ALR,1, "can-allocate-row ri=%d mode=%d", ri, mode);
 
+	/* A hardware row must not alias the unassigned group marker. */
+	if ((u_int)ri >= PMC_ROW_UNASSIGNED)
+		return (false);
 	if (PMC_IS_SYSTEM_MODE(mode))
 		disp = PMC_DISP_STANDALONE;
 	else
