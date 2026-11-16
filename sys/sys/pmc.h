@@ -1235,8 +1235,8 @@ struct pmc_classdep {
 	/*
 	 * PMU grouping and multiplex constraint functions. Optional.
 	 */
-	int (*pcd_can_assign_pmc)(int _ri, struct pmc *_pm,
-		const struct pmc_op_pmcallocate *_a);
+	int (*pcd_can_assign_pmc)(int _ri, int _cpu, struct pmc *_pm,
+	    const struct pmc_op_pmcallocate *_a);
 	int (*pcd_get_sched_constraint)(struct pmc *_pm,
 	    const struct pmc_op_pmcallocate *_a,
 	    struct pmc_sched_constraint *_cons);

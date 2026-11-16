@@ -57,6 +57,8 @@
 #include <machine/specialreg.h>
 #include <machine/smp.h>
 
+#include "hwpmc_pmu.h"
+
 #define	OVERFLOW_WAIT_COUNT	50
 
 DPCPU_DEFINE_STATIC(uint32_t, nmi_counter);
@@ -787,7 +789,7 @@ amd_can_assign_pmc(int ri, int cpu, struct pmc *pm,
 	 * An odd core row reserved by a process-mode merge is busy on
 	 * every CPU, because the merge PMC can run on any of them.
 	 */
-	if ((ri & 1) != 0 && ri < amd_core_npmcs &&
+	if (cpu != PMC_CPU_ANY && (ri & 1) != 0 && ri < amd_core_npmcs &&
 	    amd_process_mode_merge_table[ri] != 0)
 		return (EINVAL);
 
@@ -808,10 +810,9 @@ amd_can_assign_pmc(int ri, int cpu, struct pmc *pm,
 		 * one row per PMC, so the driver reserves the odd row itself;
 		 * see amd_merge_can_reserve().
 		 */
-		if (amd_is_merge_event(ri, config)) {
-			if (!amd_merge_can_reserve(cpu, ri, pm))
-				return (EINVAL);
-		}
+		if (cpu != PMC_CPU_ANY && amd_is_merge_event(ri, config) &&
+		    !amd_merge_can_reserve(cpu, ri, pm))
+			return (EINVAL);
 
 		return (0);
 	}
@@ -847,6 +848,59 @@ amd_can_assign_pmc(int ri, int cpu, struct pmc *pm,
 		    "AMD unitmask %#jx exceeds allowed mask %#jx",
 		    (uintmax_t)unitmask, (uintmax_t)allowed_unitmask));
 
+	return (0);
+}
+
+/*
+ * Return scheduling constraints for AMD PMCs.
+ */
+static int
+amd_get_sched_constraint(struct pmc *pm __unused,
+    const struct pmc_op_pmcallocate *a, pmc_sched_constraint_t *cons)
+{
+	u_int first, count, i;
+
+	if (cons == NULL || a == NULL)
+		return (EINVAL);
+	bzero(cons, sizeof(*cons));
+
+	if (a->pm_md.pm_amd.pm_amd_sub_class != PMC_AMD_SUB_CLASS_CORE &&
+	    a->pm_mode != PMC_MODE_SC)
+		return (EXTERROR(EOPNOTSUPP,
+		    "AMD L3 and DF groups require system counting"));
+	switch (a->pm_md.pm_amd.pm_amd_sub_class) {
+	case PMC_AMD_SUB_CLASS_CORE:
+		first = 0;
+		count = amd_core_npmcs;
+		break;
+	case PMC_AMD_SUB_CLASS_L3_CACHE:
+		first = amd_core_npmcs;
+		count = amd_l3_npmcs;
+		break;
+	case PMC_AMD_SUB_CLASS_DATA_FABRIC:
+		first = amd_core_npmcs + amd_l3_npmcs;
+		count = amd_df_npmcs;
+		break;
+	default:
+		return (EXTERROR(EOPNOTSUPP,
+		    "AMD PMC subclass does not support groups"));
+	}
+	if (count == 0 || first >= PMC_ROWSET_SIZE ||
+	    count > PMC_ROWSET_SIZE - first)
+		return (EOPNOTSUPP);
+
+	cons->pc_flags = PMC_SC_F_SHARED;
+	if ((a->pm_flags & PMC_F_EV_PMU) != 0 && first == 0 &&
+	    amd_is_merge_event(0, a->pm_md.pm_amd.pm_amd_config))
+		cons->pc_flags |= PMC_SC_F_PAIR;
+	for (i = 0; i < count; i++) {
+		if ((cons->pc_flags & PMC_SC_F_PAIR) != 0 &&
+		    ((i & 1) != 0 || i + 1 == count))
+			continue;
+		BIT_SET(PMC_ROWSET_SIZE, first + i, &cons->pc_allowed_rows);
+		cons->pc_weight++;
+	}
+	cons->pc_fixed_row = (uint8_t)first;
 	return (0);
 }
 
@@ -954,16 +1008,28 @@ static int
 amd_release_pmc(int cpu, int ri, struct pmc *pmc)
 {
 	struct pmc_hw *phw __diagused;
+	struct pmc *cur __diagused;
 
 	KASSERT(cpu >= 0 && cpu < pmc_cpu_max(),
 	    ("[amd,%d] illegal CPU value %d", __LINE__, cpu));
 	KASSERT(ri >= 0 && ri < amd_npmcs,
 	    ("[amd,%d] illegal row-index %d", __LINE__, ri));
+	KASSERT(pmc != NULL,
+	    ("[amd,%d] null pmc", __LINE__));
 
 	phw = &amd_pcpu[cpu]->pc_amdpmcs[ri];
+	cur = atomic_load_ptr(&phw->phw_pmc);
 
-	KASSERT(phw->phw_pmc == NULL,
-	    ("[amd,%d] PHW pmc %p non-NULL", __LINE__, phw->phw_pmc));
+	/*
+	 * Multiple owners and CPUs share a process-mode row.
+	 * Another owner can run on this row on any CPU during release.
+	 * A system-mode row belongs to one PMC on this CPU.
+	 */
+	KASSERT(PMC_IS_VIRTUAL_MODE(PMC_TO_MODE(pmc)) ?
+	    (cur == NULL || (cur != pmc &&
+	    PMC_IS_VIRTUAL_MODE(PMC_TO_MODE(cur)))) : cur == NULL,
+	    ("[amd,%d] PHW pmc %p unexpected for pmc %p on cpu %d ri %d",
+	    __LINE__, cur, pmc, cpu, ri));
 
 	/*
 	 * The PMC has already been deconfigured on every CPU, so the
@@ -2184,6 +2250,10 @@ pmc_amd_initialize(void)
 	pcd->pcd_stop_pmc	= amd_stop_pmc;
 	pcd->pcd_write_pmc	= amd_write_pmc;
 	pcd->pcd_get_caps	= amd_get_caps;
+
+	/* These are the grouping and multiplex constraint functions. */
+	pcd->pcd_can_assign_pmc		= amd_can_assign_pmc;
+	pcd->pcd_get_sched_constraint	= amd_get_sched_constraint;
 
 	pmc_mdep->pmd_cputype	= cputype;
 	pmc_mdep->pmd_intr	= amd_intr;
