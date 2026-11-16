@@ -203,6 +203,106 @@ ATF_TC_BODY(pmcattach_running_pmc, tc)
 	ATF_REQUIRE_EQ(0, pmc_release(pmcid));
 }
 
+ATF_TC_WITHOUT_HEAD(group_unsupported);
+ATF_TC_BODY(group_unsupported, tc)
+{
+	pmc_id_t id;
+	int rows;
+
+	ATF_REQUIRE_FEATURE("exterr_strings");
+	require_hwpmc();
+	rows = pmc_npmc(0);
+	ATF_REQUIRE(rows > 0);
+	clear_exterr();
+	ATF_REQUIRE_ERRNO(EOPNOTSUPP, pmc_allocate_group("SOFT-CLOCK.HARD",
+	    PMC_MODE_TC, 0, PMC_CPU_ANY, &id, 0) == -1);
+	if (rows > 128) {
+		require_exterr("Too many hardware rows");
+		return;
+	}
+	require_exterr("does not support groups");
+}
+
+ATF_TC_WITHOUT_HEAD(group_amd_subclass);
+ATF_TC_BODY(group_amd_subclass, tc)
+{
+	struct pmc_op_pmcallocate pa;
+
+	ATF_REQUIRE_FEATURE("exterr_strings");
+	require_hwpmc();
+	require_class(PMC_CLASS_AMD, "AMD");
+	if (pmc_npmc(0) > 128)
+		atf_tc_skip("no deferred handles");
+	memset(&pa, 0, sizeof(pa));
+	pa.pm_class = PMC_CLASS_AMD;
+	pa.pm_flags = PMC_F_EV_PMU | PMC_F_GROUP_DEFER;
+	pa.pm_mode = PMC_MODE_TC;
+	pa.pm_cpu = PMC_CPU_ANY;
+	pa.pm_md.pm_amd.pm_amd_sub_class = PMC_AMD_SUB_CLASS_L3_CACHE;
+	clear_exterr();
+	ATF_REQUIRE_ERRNO(EOPNOTSUPP, hwpmc_call(PMC_OP_PMCALLOCATE, &pa) == -1);
+	require_exterr("require system counting");
+	pa.pm_md.pm_amd.pm_amd_sub_class = PMC_AMD_SUB_CLASS_DATA_FABRIC;
+	clear_exterr();
+	ATF_REQUIRE_ERRNO(EOPNOTSUPP, hwpmc_call(PMC_OP_PMCALLOCATE, &pa) == -1);
+	require_exterr("require system counting");
+	pa.pm_mode = PMC_MODE_SC;
+	pa.pm_cpu = 0;
+	pa.pm_md.pm_amd.pm_amd_sub_class = PMC_AMD_SUB_CLASS_UMC;
+	clear_exterr();
+	ATF_REQUIRE_ERRNO(EOPNOTSUPP, hwpmc_call(PMC_OP_PMCALLOCATE, &pa) == -1);
+	require_exterr("subclass does not support groups");
+}
+
+ATF_TC_WITHOUT_HEAD(group_counting_logfile);
+ATF_TC_BODY(group_counting_logfile, tc)
+{
+	FILE *log;
+	pmc_id_t leader, sibling;
+	uint32_t gid;
+
+	ATF_REQUIRE_FEATURE("exterr_strings");
+	require_hwpmc();
+	require_class(PMC_CLASS_AMD, "AMD");
+	if (pmc_npmc(0) > 128)
+		atf_tc_skip("no deferred handles");
+	ATF_REQUIRE_EQ(0, pmc_allocate_group("instructions", PMC_MODE_TC,
+	    0, PMC_CPU_ANY, &leader, 0));
+	ATF_REQUIRE_EQ(0, pmc_allocate_group("instructions", PMC_MODE_TC,
+	    PMC_F_LOG_PROCEXIT, PMC_CPU_ANY, &sibling, 0));
+	ATF_REQUIRE_EQ(0, pmc_group_create(&gid));
+	ATF_REQUIRE_EQ(0, pmc_group_add(gid, leader, 1));
+	ATF_REQUIRE_EQ(0, pmc_group_add(gid, sibling, 0));
+	ATF_REQUIRE_EQ(0, pmc_group_commit(gid));
+	ATF_REQUIRE_EQ(0, pmc_attach(leader, getpid()));
+	clear_exterr();
+	ATF_REQUIRE_ERRNO(EINVAL, pmc_start(leader) == -1);
+	require_exterr("PMC group member requires a log file");
+	log = tmpfile();
+	ATF_REQUIRE(log != NULL);
+	ATF_REQUIRE_EQ(0, pmc_configure_logfile(fileno(log)));
+	ATF_REQUIRE_EQ(0, pmc_start(leader));
+	ATF_REQUIRE_EQ(0, pmc_stop(leader));
+	ATF_REQUIRE_EQ(0, pmc_release(leader));
+	ATF_REQUIRE_EQ(0, pmc_configure_logfile(-1));
+	ATF_REQUIRE_EQ(0, fclose(log));
+}
+
+ATF_TC_WITHOUT_HEAD(pmcstart_no_logfile);
+ATF_TC_BODY(pmcstart_no_logfile, tc)
+{
+	pmc_id_t pmcid;
+
+	ATF_REQUIRE_FEATURE("exterr_strings");
+	require_hwpmc();
+	ATF_REQUIRE_EQ(0, pmc_allocate("SOFT-CLOCK.HARD", PMC_MODE_TC,
+	    PMC_F_LOG_PROCEXIT, PMC_CPU_ANY, &pmcid, 0));
+	clear_exterr();
+	ATF_REQUIRE_ERRNO(EINVAL, pmc_start(pmcid) == -1);
+	require_exterr("PMC requires a log file");
+	ATF_REQUIRE_EQ(0, pmc_release(pmcid));
+}
+
 ATF_TC_WITHOUT_HEAD(pmcrw_no_flags);
 ATF_TC_BODY(pmcrw_no_flags, tc)
 {
@@ -435,6 +535,10 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pmcallocate_invalid_flags);
 	ATF_TP_ADD_TC(tp, pmcattach_system_mode);
 	ATF_TP_ADD_TC(tp, pmcattach_running_pmc);
+	ATF_TP_ADD_TC(tp, group_unsupported);
+	ATF_TP_ADD_TC(tp, group_amd_subclass);
+	ATF_TP_ADD_TC(tp, group_counting_logfile);
+	ATF_TP_ADD_TC(tp, pmcstart_no_logfile);
 	ATF_TP_ADD_TC(tp, pmcrw_no_flags);
 	ATF_TP_ADD_TC(tp, pmcrw_write_running);
 	ATF_TP_ADD_TC(tp, amd_invalid_subclass);

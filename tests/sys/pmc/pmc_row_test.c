@@ -88,7 +88,7 @@ ATF_TC_HEAD(system_sampling_needs_logfile, tc)
 {
 	atf_tc_set_md_var(tc, "descr",
 	    "Starting a system sampling PMC without a configured log file "
-	    "fails with EDOOFUS");
+	    "fails with EINVAL");
 	atf_tc_set_md_var(tc, "require.user", "root");
 }
 ATF_TC_BODY(system_sampling_needs_logfile, tc)
@@ -108,8 +108,8 @@ ATF_TC_BODY(system_sampling_needs_logfile, tc)
 		(void)pmc_release(id);
 		atf_tc_fail("pmc_start() succeeded without a log file");
 	}
-	ATF_CHECK_MSG(errno == EDOOFUS,
-	    "pmc_start() failed with %d (%s), expected EDOOFUS", errno,
+	ATF_CHECK_MSG(errno == EINVAL,
+	    "pmc_start() failed with %d (%s), expected EINVAL", errno,
 	    strerror(errno));
 	ATF_REQUIRE(pmc_release(id) == 0);
 }

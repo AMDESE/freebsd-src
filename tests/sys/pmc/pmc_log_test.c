@@ -174,7 +174,7 @@ ATF_TC_BODY(sampling_foreign_target_needs_a_log, tc)
 	ATF_CHECK_MSG(pmc_start(id) != 0,
 	    "a sampling PMC attached to another process started with no log "
 	    "configured");
-	ATF_CHECK_MSG(errno == EDOOFUS, "pmc_start: expected EDOOFUS, got %s",
+	ATF_CHECK_MSG(errno == EINVAL, "pmc_start: expected EINVAL, got %s",
 	    strerror(errno));
 
 	ATF_CHECK_MSG(pmc_detach(id, child) == 0, "pmc_detach: %s",
