@@ -221,9 +221,10 @@ static bool	pmc_can_allocate_rowindex(struct proc *p, unsigned int ri,
 static void	pmc_capture_user_callchain(int cpu, int soft,
     struct trapframe *tf);
 static void	pmc_cleanup(void);
-static int	pmc_detach_process(struct proc *p, struct pmc *pm);
+static int	pmc_detach_process(struct proc *p, struct pmc *pm,
+    struct pmc_processhash *dead);
 static int	pmc_detach_one_process(struct proc *p, struct pmc *pm,
-    int flags);
+    struct pmc_processhash *dead);
 static void	pmc_destroy_owner_descriptor(struct pmc_owner *po);
 static void	pmc_destroy_pmc_descriptor(struct pmc *pm);
 static void	pmc_destroy_process_descriptor(struct pmc_process *pp);
@@ -238,6 +239,7 @@ static struct pmc_process *pmc_find_process_descriptor(struct proc *p,
 static struct pmc_thread *pmc_find_thread_descriptor(struct pmc_process *pp,
     struct thread *td, uint32_t mode);
 static void	pmc_force_context_switch(void);
+static void	pmc_force_switch_out(struct pmc *pm);
 static void	pmc_link_target_process(struct pmc *pm,
     struct pmc_process *pp);
 static void	pmc_log_all_process_mappings(struct pmc_owner *po);
@@ -262,6 +264,7 @@ static void	pmc_process_threadexit(struct thread *td);
 static void	pmc_process_thread_add(struct thread *td);
 static void	pmc_process_thread_delete(struct thread *td);
 static void	pmc_process_thread_userret(struct thread *td);
+static void	pmc_reclaim_processes(struct pmc_processhash *dead);
 static void	pmc_release_pmc_descriptor(struct pmc *pmc);
 static void	pmc_remove_owner(struct pmc_owner *po);
 static void	pmc_remove_process_descriptor(struct pmc_process *pp);
@@ -273,6 +276,7 @@ static void	pmc_thread_descriptor_pool_drain(void);
 static void	pmc_thread_descriptor_pool_free(struct pmc_thread *pt);
 static void	pmc_unlink_target_process(struct pmc *pmc,
     struct pmc_process *pp);
+static void	pmc_wait_for_readers(void);
 
 static int	generic_switch_in(struct pmc_cpu *pc, struct pmc_process *pp);
 static int	generic_switch_out(struct pmc_cpu *pc, struct pmc_process *pp);
@@ -688,6 +692,13 @@ pmc_ri_to_classdep(struct pmc_mdep *md __unused, int ri, int *adjri)
  *   with their own private spin-mutexes, "pmc_processhash_mtx" and
  *   "pmc_ownerhash_mtx".
  *
+ *   pmc_processhash_mtx protects the lookup, not the lifetime of the
+ *   descriptor.  Readers without pmc_sx must enter global_epoch or
+ *   global_epoch_preempt before the lookup.  Stay in that epoch through
+ *   the last use of the descriptor and its PMC pointers.  Remove the
+ *   descriptor from the hash, then call pmc_wait_for_readers() before
+ *   you free it.
+ *
  * - Interrupt handlers work in a lock free manner.  At interrupt
  *   time, handlers look at the PMC pointer (phw->phw_pmc) configured
  *   when the PMC was started.  If this pointer is NULL, the interrupt
@@ -818,6 +829,41 @@ pmc_force_context_switch(void)
 {
 
 	pause("pmcctx", 1);
+}
+
+/*
+ * Preempt CPUs that still hold this process-mode PMC so switch-out
+ * unloads it. The caller must stop new loads first.
+ */
+static void
+pmc_force_switch_out(struct pmc *pm)
+{
+	struct pmc_binding pb;
+	struct pmc_classdep *pcd;
+	struct pmc *phw_pm;
+	int adjri, cpu;
+	bool bound;
+
+	KASSERT(PMC_IS_VIRTUAL_MODE(PMC_TO_MODE(pm)),
+	    ("[pmc,%d] pm=%p is not a process-mode PMC", __LINE__, pm));
+
+	pcd = pmc_ri_to_classdep(md, PMC_TO_ROWINDEX(pm), &adjri);
+	bound = false;
+	CPU_FOREACH(cpu) {
+		if (!pmc_cpu_is_active(cpu))
+			continue;
+		phw_pm = NULL;
+		(void)(*pcd->pcd_get_config)(cpu, adjri, &phw_pm);
+		if (phw_pm != pm)
+			continue;
+		if (!bound) {
+			pmc_save_cpu_binding(&pb);
+			bound = true;
+		}
+		pmc_select_cpu(cpu);
+	}
+	if (bound)
+		pmc_restore_cpu_binding(&pb);
 }
 
 uint64_t
@@ -988,7 +1034,8 @@ pmc_unlink_target_process(struct pmc *pm, struct pmc_process *pp)
 	    ("[pmc,%d] PMC ri %d mismatch pmc %p pp->[ri] %p", __LINE__,
 		ri, pm, pp->pp_pmcs[ri].pp_pmc));
 
-	pp->pp_pmcs[ri].pp_pmc = NULL;
+	atomic_store_rel_ptr((uintptr_t *)&pp->pp_pmcs[ri].pp_pmc,
+	    (uintptr_t)NULL);
 	pp->pp_pmcs[ri].pp_pmcval = (pmc_value_t)0;
 
 	/* Clear the per-thread values at this row index. */
@@ -1114,6 +1161,7 @@ pmc_attach_process(struct proc *p, struct pmc *pm)
 {
 	int error;
 	struct proc *top;
+	struct pmc_processhash dead = LIST_HEAD_INITIALIZER(dead);
 
 	sx_assert(&pmc_sx, SX_XLOCKED);
 
@@ -1154,20 +1202,22 @@ pmc_attach_process(struct proc *p, struct pmc *pm)
 	}
 
 	if (error != 0)
-		(void)pmc_detach_process(top, pm);
+		(void)pmc_detach_process(top, pm, &dead);
 
 done:
 	sx_sunlock(&proctree_lock);
+	if (!LIST_EMPTY(&dead))
+		pmc_reclaim_processes(&dead);
 	return (error);
 }
 
 /*
- * Detach a process from a PMC.  If there are no other PMCs tracking
- * this process, remove the process structure from its hash table.  If
- * 'flags' contains PMC_FLAG_REMOVE, then free the process structure.
+ * Queue each empty descriptor for reclamation after the tree walk.
+ * Exec passes NULL because it still needs the descriptor for its scan.
  */
 static int
-pmc_detach_one_process(struct proc *p, struct pmc *pm, int flags)
+pmc_detach_one_process(struct proc *p, struct pmc *pm,
+    struct pmc_processhash *dead)
 {
 	int ri;
 	struct pmc_process *pp;
@@ -1179,8 +1229,8 @@ pmc_detach_one_process(struct proc *p, struct pmc *pm, int flags)
 
 	ri = PMC_TO_ROWINDEX(pm);
 
-	PMCDBG6(PRC,ATT,2, "detach-one pm=%p ri=%d proc=%p (%d, %s) flags=0x%x",
-	    pm, ri, p, p->p_pid, p->p_comm, flags);
+	PMCDBG5(PRC,ATT,2, "detach-one pm=%p ri=%d proc=%p (%d, %s)",
+	    pm, ri, p, p->p_pid, p->p_comm);
 
 	if ((pp = pmc_find_process_descriptor(p, 0)) == NULL)
 		return (ESRCH);
@@ -1228,19 +1278,22 @@ pmc_detach_one_process(struct proc *p, struct pmc *pm, int flags)
 	 * multi-threaded target, or a target running on another CPU),
 	 * drain those references first: the target is already unlinked so
 	 * it cannot reload the PMC, and P_HWPMC is still set so those
-	 * CPUs' switch-out reclaim still runs.  Bounded by the target
-	 * threads being scheduled out.
+	 * CPUs' switch-out reclaim still runs. Preempt CPUs that still
+	 * hold the PMC so a lone target thread switches out.
 	 */
 	if (PMC_IS_VIRTUAL_MODE(PMC_TO_MODE(pm)) &&
 	    LIST_EMPTY(&pm->pm_targets)) {
-		while (counter_u64_fetch(pm->pm_runcount) > 0)
+		/* Wait for switch-in readers before draining runcount. */
+		epoch_wait(global_epoch);
+		while (counter_u64_fetch(pm->pm_runcount) > 0) {
+			pmc_force_switch_out(pm);
 			pmc_force_context_switch();
+		}
 	}
 
 	pmc_remove_process_descriptor(pp);
-
-	if (flags & PMC_FLAG_REMOVE)
-		pmc_destroy_process_descriptor(pp);
+	if (dead != NULL)
+		LIST_INSERT_HEAD(dead, pp, pp_next);
 
 	PROC_LOCK(p);
 	p->p_flag &= ~P_HWPMC;
@@ -1253,7 +1306,8 @@ pmc_detach_one_process(struct proc *p, struct pmc *pm, int flags)
  * Detach a process and optionally its descendants from a PMC.
  */
 static int
-pmc_detach_process(struct proc *p, struct pmc *pm)
+pmc_detach_process(struct proc *p, struct pmc *pm,
+    struct pmc_processhash *dead)
 {
 	struct proc *top;
 
@@ -1263,7 +1317,7 @@ pmc_detach_process(struct proc *p, struct pmc *pm)
 	    PMC_TO_ROWINDEX(pm), p, p->p_pid, p->p_comm);
 
 	if ((pm->pm_flags & PMC_F_DESCENDANTS) == 0)
-		return (pmc_detach_one_process(p, pm, PMC_FLAG_REMOVE));
+		return (pmc_detach_one_process(p, pm, dead));
 
 	/*
 	 * Traverse all children, detaching them from this PMC.  We
@@ -1274,7 +1328,7 @@ pmc_detach_process(struct proc *p, struct pmc *pm)
 
 	top = p;
 	for (;;) {
-		(void)pmc_detach_one_process(p, pm, PMC_FLAG_REMOVE);
+		(void)pmc_detach_one_process(p, pm, dead);
 
 		if (!LIST_EMPTY(&p->p_children)) {
 			p = LIST_FIRST(&p->p_children);
@@ -1401,8 +1455,7 @@ pmc_process_exec(struct thread *td, struct pmckern_procexec *pk)
 			PROC_UNLOCK(owner);
 
 			if (priv_check_cred(cred, PRIV_DEBUG_DIFFCRED) != 0)
-				pmc_detach_one_process(td->td_proc, pm,
-				    PMC_FLAG_NONE);
+				pmc_detach_one_process(td->td_proc, pm, NULL);
 
 			crfree(cred);
 		}
@@ -1417,8 +1470,10 @@ pmc_process_exec(struct thread *td, struct pmckern_procexec *pk)
 	 * PMCs, we can remove the process entry and free
 	 * up space.
 	 */
-	if (pp->pp_refcnt == 0)
+	if (pp->pp_refcnt == 0) {
+		pmc_wait_for_readers();
 		pmc_destroy_process_descriptor(pp);
+	}
 }
 
 /*
@@ -1469,8 +1524,11 @@ pmc_process_csw_in(struct thread *td)
 
 	p = td->td_proc;
 	pt = NULL;
-	if ((pp = pmc_find_process_descriptor(p, PMC_FLAG_NONE)) == NULL)
+	epoch_enter(global_epoch);
+	if ((pp = pmc_find_process_descriptor(p, PMC_FLAG_NONE)) == NULL) {
+		epoch_exit(global_epoch);
 		return;
+	}
 
 	KASSERT(pp->pp_proc == td->td_proc,
 	    ("[pmc,%d] not my thread state", __LINE__));
@@ -1487,7 +1545,9 @@ pmc_process_csw_in(struct thread *td)
 
 	pc = pmc_pcpu[cpu];
 	for (ri = 0; ri < md->pmd_npmc; ri++) {
-		if ((pm = pp->pp_pmcs[ri].pp_pmc) == NULL)
+		pm = (struct pmc *)atomic_load_acq_ptr(
+		    (uintptr_t *)&pp->pp_pmcs[ri].pp_pmc);
+		if (pm == NULL)
 			continue;
 
 		KASSERT(PMC_IS_VIRTUAL_MODE(PMC_TO_MODE(pm)),
@@ -1609,6 +1669,7 @@ pmc_process_csw_in(struct thread *td)
 	pmc_process_csw_start_all(cpu);
 
 	critical_exit();
+	epoch_exit(global_epoch);
 }
 
 /*
@@ -1715,6 +1776,7 @@ pmc_process_csw_out(struct thread *td)
 	 * are currently running on hardware.
 	 */
 	p = td->td_proc;
+	epoch_enter(global_epoch);
 	pp = pmc_find_process_descriptor(p, PMC_FLAG_NONE);
 
 	critical_enter();
@@ -1780,10 +1842,8 @@ pmc_process_csw_out(struct thread *td)
 		 * save the reading.
 		 */
 		if (pm->pm_state != PMC_STATE_DELETED && pp != NULL &&
-		    pp->pp_pmcs[ri].pp_pmc != NULL) {
-			KASSERT(pm == pp->pp_pmcs[ri].pp_pmc,
-			    ("[pmc,%d] pm %p != pp_pmcs[%d] %p", __LINE__,
-				pm, ri, pp->pp_pmcs[ri].pp_pmc));
+		    (struct pmc *)atomic_load_acq_ptr(
+		    (uintptr_t *)&pp->pp_pmcs[ri].pp_pmc) == pm) {
 			KASSERT(pp->pp_refcnt > 0,
 			    ("[pmc,%d] pp refcnt = %d", __LINE__,
 				pp->pp_refcnt));
@@ -1871,6 +1931,7 @@ pmc_process_csw_out(struct thread *td)
 	(void)(*md->pmd_switch_out)(pc, pp);
 
 	critical_exit();
+	epoch_exit(global_epoch);
 }
 
 /*
@@ -1894,10 +1955,12 @@ pmc_process_thread_delete(struct thread *td)
 {
 	struct pmc_process *pmc;
 
+	epoch_enter(global_epoch);
 	pmc = pmc_find_process_descriptor(td->td_proc, PMC_FLAG_NONE);
 	if (pmc != NULL)
 		pmc_thread_descriptor_pool_free(pmc_find_thread_descriptor(pmc,
 		    td, PMC_FLAG_REMOVE));
+	epoch_exit(global_epoch);
 }
 
 /*
@@ -1946,7 +2009,9 @@ pmc_process_mmap(struct thread *td, struct pmckern_map_in *pkm)
 	 * Inform sampling PMC owners tracking this process.
 	 */
 	for (ri = 0; ri < md->pmd_npmc; ri++) {
-		if ((pm = pp->pp_pmcs[ri].pp_pmc) != NULL &&
+		pm = (struct pmc *)atomic_load_acq_ptr(
+		    __DECONST(uintptr_t *, &pp->pp_pmcs[ri].pp_pmc));
+		if (pm != NULL &&
 		    PMC_IS_SAMPLING_MODE(PMC_TO_MODE(pm))) {
 			pmclog_process_map_in(pm->pm_owner,
 			    pid, pkm->pm_address, fullpath);
@@ -1985,7 +2050,8 @@ pmc_process_munmap(struct thread *td, struct pmckern_map_out *pkm)
 		return;
 
 	for (ri = 0; ri < md->pmd_npmc; ri++) {
-		pm = pp->pp_pmcs[ri].pp_pmc;
+		pm = (struct pmc *)atomic_load_acq_ptr(
+		    __DECONST(uintptr_t *, &pp->pp_pmcs[ri].pp_pmc));
 		if (pm != NULL && PMC_IS_SAMPLING_MODE(PMC_TO_MODE(pm))) {
 			pmclog_process_map_out(pm->pm_owner, pid,
 			    pkm->pm_address, pkm->pm_address + pkm->pm_size);
@@ -2695,6 +2761,27 @@ pmc_destroy_process_descriptor(struct pmc_process *pp)
 	free(pp, M_PMC);
 }
 
+static void
+pmc_wait_for_readers(void)
+{
+
+	epoch_wait(global_epoch);
+	epoch_wait_preempt(global_epoch_preempt);
+}
+
+/* Release also needs the wait for the PMC when the list is empty. */
+static void
+pmc_reclaim_processes(struct pmc_processhash *dead)
+{
+	struct pmc_process *pp;
+
+	pmc_wait_for_readers();
+	while ((pp = LIST_FIRST(dead)) != NULL) {
+		LIST_REMOVE(pp, pp_next);
+		pmc_destroy_process_descriptor(pp);
+	}
+}
+
 /*
  * Find an owner descriptor corresponding to proc 'p'.
  */
@@ -2769,8 +2856,8 @@ pmc_wait_for_pmc_idle(struct pmc *pm)
 	maxloop = 100 * pmc_cpu_max();
 #endif
 	/*
-	 * Loop (with a forced context switch) till the PMC's runcount
-	 * comes down to zero.
+	 * Wait for the PMC runcount to hit zero. Preempt CPUs that still
+	 * hold a process-mode PMC so busy threads unload it.
 	 */
 	pmclog_flush(pm->pm_owner, 1);
 	while (counter_u64_fetch(pm->pm_runcount) > 0) {
@@ -2782,6 +2869,8 @@ pmc_wait_for_pmc_idle(struct pmc *pm)
 		     "pmc to be free", __LINE__, PMC_TO_ROWINDEX(pm),
 		     (uintmax_t)counter_u64_fetch(pm->pm_runcount)));
 #endif
+		if (PMC_IS_VIRTUAL_MODE(PMC_TO_MODE(pm)))
+			pmc_force_switch_out(pm);
 		pmc_force_context_switch();
 	}
 }
@@ -2885,17 +2974,21 @@ pmc_release_pmc_descriptor(struct pmc *pm)
 		 *
 		 * Then we wait till all CPUs are done with this PMC.
 		 */
+		struct pmc_processhash dead_pps =
+		    LIST_HEAD_INITIALIZER(dead_pps);
+
 		pm->pm_state = PMC_STATE_DELETED;
+		/* Wait for switch-in readers that saw PMC_STATE_RUNNING. */
+		epoch_wait(global_epoch);
 
 		/* Wait for the PMCs runcount to come to zero. */
 		pmc_wait_for_pmc_idle(pm);
 
 		/*
 		 * At this point the PMC is off all CPUs and cannot be freshly
-		 * scheduled onto a CPU. It is now safe to unlink all targets
-		 * from this PMC. If a process-record's refcount falls to zero,
-		 * we remove it from the hash table. The module-wide SX lock
-		 * protects us from races.
+		 * scheduled onto a CPU. Unlink all targets, unhash empty
+		 * process records, then wait for unlocked readers before
+		 * freeing any process record or the PMC itself.
 		 */
 		LIST_FOREACH_SAFE(ptgt, &pm->pm_targets, pt_next, tmp) {
 			pp = ptgt->pt_process;
@@ -2903,15 +2996,12 @@ pmc_release_pmc_descriptor(struct pmc *pm)
 
 			PMCDBG1(PMC,REL,3, "pp->refcnt=%d", pp->pp_refcnt);
 
-			/*
-			 * If the target process record shows that no PMCs are
-			 * attached to it, reclaim its space.
-			 */
 			if (pp->pp_refcnt == 0) {
 				pmc_remove_process_descriptor(pp);
-				pmc_destroy_process_descriptor(pp);
+				LIST_INSERT_HEAD(&dead_pps, pp, pp_next);
 			}
 		}
+		pmc_reclaim_processes(&dead_pps);
 
 		cpu = curthread->td_oncpu; /* setup cpu for pmd_release() */
 	}
@@ -3744,6 +3834,7 @@ pmc_do_op_pmcattach(struct thread *td, struct pmc_op_pmcattach a)
 static int
 pmc_do_op_pmcdetach(struct thread *td, struct pmc_op_pmcattach a)
 {
+	struct pmc_processhash dead = LIST_HEAD_INITIALIZER(dead);
 	struct pmc *pm;
 	struct proc *p;
 	int error;
@@ -3772,8 +3863,9 @@ pmc_do_op_pmcdetach(struct thread *td, struct pmc_op_pmcattach a)
 
 	PROC_UNLOCK(p);	/* pfind() returns a locked process */
 
-	if (error == 0)
-		error = pmc_detach_process(p, pm);
+	error = pmc_detach_process(p, pm, &dead);
+	if (!LIST_EMPTY(&dead))
+		pmc_reclaim_processes(&dead);
 
 	return (error);
 }
@@ -5388,7 +5480,8 @@ pmc_process_exit(void *arg __unused, struct proc *p)
 			pmc_unlink_target_process(pm, pp);
 		}
 	}
-	free(pp, M_PMC);
+	pmc_wait_for_readers();
+	pmc_destroy_process_descriptor(pp);
 
 out:
 	/*
@@ -5978,6 +6071,7 @@ pmc_cleanup(void)
 	}
 
 	pmc_hook = NULL; /* prevent new threads from entering module */
+	pmc_wait_for_readers();
 
 	/* deregister event handlers */
 	EVENTHANDLER_DEREGISTER(process_fork, pmc_fork_tag);

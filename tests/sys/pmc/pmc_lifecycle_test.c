@@ -240,6 +240,47 @@ ATF_TC_BODY(release_running_attached, tc)
 	}
 }
 
+/*
+ * Release the only PMC attached to targets that switch in and out.
+ * Each release frees every target process descriptor while the targets
+ * run the context switch hooks.
+ */
+ATF_TC_WITHOUT_HEAD(release_while_targets_switch);
+ATF_TC_BODY(release_while_targets_switch, tc)
+{
+	pid_t pids[16];
+	pmc_id_t id;
+	int i, iter;
+
+	require_hwpmc();
+	for (i = 0; i < (int)nitems(pids); i++) {
+		pids[i] = fork();
+		ATF_REQUIRE_MSG(pids[i] != -1, "fork: %s", strerror(errno));
+		if (pids[i] == 0) {
+			for (;;) {
+				for (volatile int j = 0; j < 200000; j++)
+					;
+				(void)usleep(50);
+			}
+		}
+	}
+
+	for (iter = 0; iter < 50; iter++) {
+		id = require_soft_pmc(PMC_MODE_TC);
+		for (i = 0; i < (int)nitems(pids); i++)
+			ATF_REQUIRE_MSG(pmc_attach(id, pids[i]) == 0,
+			    "pmc_attach: %s", strerror(errno));
+		ATF_REQUIRE_MSG(pmc_start(id) == 0, "pmc_start: %s",
+		    strerror(errno));
+		(void)usleep(1000);
+		ATF_REQUIRE_MSG(pmc_release(id) == 0, "pmc_release: %s",
+		    strerror(errno));
+	}
+
+	for (i = 0; i < (int)nitems(pids); i++)
+		reap(pids[i]);
+}
+
 /**
  * @internal
  * The owner exits before the target.  A child process is the owner:
@@ -427,6 +468,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, attach_detach_bookkeeping);
 	ATF_TP_ADD_TC(tp, detach_after_target_reaped);
 	ATF_TP_ADD_TC(tp, release_running_attached);
+	ATF_TP_ADD_TC(tp, release_while_targets_switch);
 	ATF_TP_ADD_TC(tp, owner_exit_before_target);
 	ATF_TP_ADD_TC(tp, exhaust_then_release_reverse);
 	ATF_TP_ADD_TC(tp, descendants_inherit_and_release);
