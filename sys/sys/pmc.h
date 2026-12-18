@@ -1043,6 +1043,7 @@ struct pmc_owner  {
 	struct mtx		po_mtx;		/* spin lock for (o) */
 	struct proc		*po_owner;	/* owner proc */
 	uint32_t		po_flags;	/* (k) flags PMC_PO_* */
+	u_int			po_ngroups;	/* (k) groups on po_groups */
 	struct proc		*po_kthread;	/* (k) helper kthread */
 	struct file		*po_file;	/* file reference */
 	int			po_error;	/* recorded error */

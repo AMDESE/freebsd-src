@@ -272,7 +272,7 @@ int pmu_event_get_constraint(pmu_event_t *pe,
 /*
  * This is the group lifecycle (hwpmc_pmu.c).
  */
-void pmu_group_create(struct pmc_owner *po, uint32_t *pg_id);
+int pmu_group_create(struct pmc_owner *po, uint32_t *pg_id);
 int pmu_group_add(pmu_group_t *pg, struct pmc *pm, bool leader);
 int pmu_group_commit(pmu_group_t *pg);
 pmu_group_t *pmu_group_lookup(struct pmc_owner *po, uint32_t pg_id);

@@ -200,6 +200,42 @@ ATF_TC_BODY(uncommitted_release, tc)
 	ATF_REQUIRE(pmc_release(probe) == 0);
 }
 
+ATF_TC_WITHOUT_HEAD(owner_limit);
+ATF_TC_BODY(owner_limit, tc)
+{
+	pmc_id_t leader;
+	uint32_t groupid;
+	pid_t pid;
+	int i, limit, status;
+
+	require_hwpmc();
+	limit = 32 * (pmc_ncpu() + 1);
+	leader = allocate_grouped();
+	ATF_REQUIRE_EQ(0, pmc_group_create(&groupid));
+	ATF_REQUIRE_EQ(0, pmc_group_add(groupid, leader, 1));
+	ATF_REQUIRE_EQ(0, pmc_group_commit(groupid));
+	for (i = 1; i < limit; i++)
+		ATF_REQUIRE_EQ(0, pmc_group_create(&groupid));
+	ATF_REQUIRE_ERRNO(ENOSPC, pmc_group_create(&groupid) == -1);
+
+	pid = fork();
+	ATF_REQUIRE(pid >= 0);
+	if (pid == 0)
+		_exit(pmc_group_create(&groupid) != 0);
+	ATF_REQUIRE_EQ(pid, waitpid(pid, &status, 0));
+	ATF_REQUIRE(WIFEXITED(status));
+	ATF_REQUIRE_EQ(0, WEXITSTATUS(status));
+
+	ATF_REQUIRE_EQ(0, pmc_release(leader));
+	ATF_REQUIRE_EQ(0, pmc_group_create(&groupid));
+	ATF_REQUIRE_ERRNO(ENOSPC, pmc_group_create(&groupid) == -1);
+	leader = allocate_grouped();
+	ATF_REQUIRE_EQ(0, pmc_group_add(groupid, leader, 1));
+	ATF_REQUIRE_EQ(0, pmc_release(leader));
+	ATF_REQUIRE_EQ(0, pmc_group_create(&groupid));
+	ATF_REQUIRE_ERRNO(ENOSPC, pmc_group_create(&groupid) == -1);
+}
+
 ATF_TC_WITHOUT_HEAD(owner_exit);
 ATF_TC_BODY(owner_exit, tc)
 {
@@ -259,6 +295,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, committed_release);
 	ATF_TP_ADD_TC(tp, committed_nonleader_errno_contract);
 	ATF_TP_ADD_TC(tp, owner_exit);
+	ATF_TP_ADD_TC(tp, owner_limit);
 	ATF_TP_ADD_TC(tp, uncommitted_release);
 	ATF_TP_ADD_TC(tp, uncommitted_nonleader_release);
 	return (atf_no_error());

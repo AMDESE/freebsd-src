@@ -7376,7 +7376,9 @@ pmc_syscall_handler(struct thread *td, void *syscall_args)
 				error = ENOMEM;
 				break;
 			}
-		pmu_group_create(po, &gc.pm_groupid);
+		error = pmu_group_create(po, &gc.pm_groupid);
+		if (error != 0)
+			break;
 		PMCDBG2(PMC, ALL, 1, "groupcreate: pid=%d gid=%u",
 		    td->td_proc->p_pid, gc.pm_groupid);
 		error = copyout(&gc, arg, sizeof(gc));

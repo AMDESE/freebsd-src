@@ -713,13 +713,17 @@ pmu_event_destroy(pmu_event_t *pe)
 	free(pe, M_PMU);
 }
 
-void
+int
 pmu_group_create(struct pmc_owner *po, uint32_t *pg_id)
 {
 	pmu_group_t *pg;
 
+	sx_assert(&pmc_sx, SX_XLOCKED);
 	KASSERT(po != NULL && pg_id != NULL,
 	    ("[pmu] pmu_group_create: null po=%p pg_id=%p", po, pg_id));
+	/* One group per deferred handle, including the process pool. */
+	if (po->po_ngroups >= PMC_HANDLE_DEFERRED_SLOTS * (pmc_cpu_max() + 1))
+		return (ENOSPC);
 
 	pg = malloc(sizeof(*pg), M_PMU, M_WAITOK | M_ZERO);
 	mtx_init(&pg->pg_snapshot_lock, "pmu group snapshot", NULL, MTX_SPIN);
@@ -728,7 +732,9 @@ pmu_group_create(struct pmc_owner *po, uint32_t *pg_id)
 	TAILQ_INIT(&pg->pg_events);
 	LIST_INIT(&pg->pg_targets);
 	LIST_INSERT_HEAD(&po->po_groups, pg, pg_owner_next);
+	po->po_ngroups++;
 	*pg_id = pg->pg_id;
+	return (0);
 }
 
 pmu_group_t *
@@ -907,6 +913,20 @@ pmu_group_commit(pmu_group_t *pg)
 	return (0);
 }
 
+static void
+pmu_group_unlink_owner(pmu_group_t *pg)
+{
+	struct pmc_owner *po;
+
+	po = pg->pg_owner;
+	if (po == NULL)
+		return;
+	KASSERT(po->po_ngroups > 0, ("[pmu] group count underflow"));
+	LIST_REMOVE(pg, pg_owner_next);
+	po->po_ngroups--;
+	pg->pg_owner = NULL;
+}
+
 u_int
 pmu_group_prepare_release(pmu_group_t *pg, struct pmc **members,
     u_int capacity, struct pmc_process **released_pp)
@@ -991,10 +1011,7 @@ pmu_group_prepare_release(pmu_group_t *pg, struct pmc **members,
 	}
 	pg->pg_leader = NULL;
 	pg->pg_nevents = 0;
-	if (pg->pg_owner != NULL) {
-		LIST_REMOVE(pg, pg_owner_next);
-		pg->pg_owner = NULL;
-	}
+	pmu_group_unlink_owner(pg);
 	return (n);
 }
 
@@ -1017,10 +1034,7 @@ pmu_group_release(pmu_group_t *pg)
 	KASSERT(!pg->pg_assigned && pg->pg_pp == NULL &&
 	    !pg->pg_sys_listed && !pg->pg_sscounted,
 	    ("[pmu] freeing scheduled group %u", pg->pg_id));
-	if (pg->pg_owner != NULL) {
-		LIST_REMOVE(pg, pg_owner_next);
-		pg->pg_owner = NULL;
-	}
+	pmu_group_unlink_owner(pg);
 	KASSERT(pg->pg_oncpu_threads == 0 && pg->pg_running_threads == 0,
 	    ("[pmu] freeing group with active accounting"));
 	KASSERT(!pg->pg_snapshot_pending && !pg->pg_snapshot_active,

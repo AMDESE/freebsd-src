@@ -21,7 +21,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd December 15, 2026
+.Dd December 18, 2026
 .Dt PMC 3
 .Os
 .Sh NAME
@@ -506,6 +506,15 @@ two leaders, mixed virtual and system modes, system members bound to
 different CPUs, or a leader-only flag on another member \(em and should
 be shown to the user rather than treated as absent support.
 .Ss Deferred Handle Budget
+The group limit per process is 32 times the value of
+.Fn pmc_ncpu
+plus 32.
+Empty groups count toward this limit.
+At the limit,
+.Fn pmc_group_create
+fails with
+.Er ENOSPC .
+.Pp
 A grouped PMC keeps a stable identifier from allocation until release,
 even as multiplexing moves it between hardware counters.
 These identifiers come from a pool of 32 per owning process per CPU.
